@@ -7,12 +7,34 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from handset import airplay
+from handset import airplay, device, mux
 from handset.airplay import airplay_status
 from handset.clipboard import clipboard_from_device
 from handset.screen import _parse_ios_major
 from handset.wifi import _skip_adapter
 from handset.window import ALLOWED_ACTIONS, window_action
+
+
+class UsbServiceStatusTests(unittest.TestCase):
+    def test_unreachable_usb_service_is_distinct_from_other_mux_errors(self) -> None:
+        with (
+            patch.object(device, "driver_status", return_value={"ready": True}),
+            patch.object(mux.socket, "socket") as socket_factory,
+        ):
+            socket_factory.return_value.connect.side_effect = ConnectionRefusedError
+            state = device.snapshot()
+            self.assertTrue(state["usbServiceUnavailable"])
+            self.assertIn("Apple Mobile Device Service", state["error"])
+
+            with patch.object(device, "list_devices", side_effect=mux.MuxError("Unexpected response")):
+                state = device.snapshot()
+            self.assertFalse(state["usbServiceUnavailable"])
+            self.assertEqual(state["error"], "Unexpected response")
+
+            with patch.object(device, "list_devices", return_value=[]):
+                state = device.snapshot()
+            self.assertFalse(state["usbServiceUnavailable"])
+            self.assertIsNone(state["error"])
 
 
 class ParseIosMajorTests(unittest.TestCase):

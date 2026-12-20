@@ -11,6 +11,7 @@ const phoneShell = document.querySelector("#phone-shell");
 const placeholderHint = document.querySelector("#placeholder-hint");
 const placeholderTitle = document.querySelector("#placeholder-title");
 const placeholderAction = document.querySelector("#placeholder-action");
+const appleDevicesStore = document.querySelector("#apple-devices-store");
 const pillConnection = document.querySelector("#pill-connection");
 const pillDevice = document.querySelector("#pill-device");
 const toggleGuide = document.querySelector("#toggle-guide");
@@ -124,6 +125,9 @@ async function load() {
     placeholderHint.textContent = error.message;
     placeholderAction.textContent = "Connection options";
     placeholderAction.dataset.mode = "connect";
+    placeholderAction.disabled = false;
+    placeholderAction.hidden = false;
+    appleDevicesStore.hidden = true;
     statusNote.textContent = error.message;
     statusNote.className = "warn";
   } finally {
@@ -144,6 +148,8 @@ function renderPills(state) {
   showScreen.disabled = !(connected || overWifi) || setupRequired || phase === "starting" || phase === "running";
   const visualState = phase === "running" ? "live" : error ? "error" : phase === "starting" ? "connecting" : setupRequired ? "setup" : ready ? "ready" : "disconnected";
   workspace.dataset.visualState = visualState;
+  appleDevicesStore.hidden = !((visualState === "error" || visualState === "setup") &&
+    (state.usbServiceUnavailable || driver.ready === false));
   screenNote.hidden = noDeviceReminder && phase !== "running";
   document.querySelector("#connection-entry")?.setAttribute("data-state", visualState);
   if (phase !== "running") {

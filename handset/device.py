@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from handset.mux import MuxError, list_devices, lockdown_request, open_lockdown
+from handset.mux import MuxError, MuxServiceUnavailable, list_devices, lockdown_request, open_lockdown
 
 INFO_KEYS = (
     "DeviceName",
@@ -72,14 +72,17 @@ def snapshot() -> dict:
     driver = driver_status()
     devices: list[dict] = []
     error = None
+    usb_service_unavailable = False
     try:
         devices = list_devices()
     except MuxError as exc:
         error = str(exc)
+        usb_service_unavailable = isinstance(exc, MuxServiceUnavailable)
     developer_mode = developer_mode_enabled(devices[0]["udid"]) if len(devices) == 1 else None
     return {
         "library": {"ready": True, "version": "usbmux"},
         "driver": driver,
+        "usbServiceUnavailable": usb_service_unavailable,
         "devices": devices,
         "developerMode": developer_mode,
         "error": error,

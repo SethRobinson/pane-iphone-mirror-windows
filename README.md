@@ -56,6 +56,8 @@ You also need:
 * [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k) (or iTunes) from the Microsoft Store, for the USB driver
 * Google Chrome or Microsoft Edge, which Pane uses as its window
 
+If Pane reports that Apple Mobile Device Service is unavailable, select **Open Microsoft Store** to go directly to the Apple Devices listing.
+
 Unlock the iPhone and tap **Trust This Computer** the first time you plug it in.
 
 ## Get the app

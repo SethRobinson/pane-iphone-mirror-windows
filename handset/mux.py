@@ -26,6 +26,10 @@ class MuxError(ConnectionError):
     pass
 
 
+class MuxServiceUnavailable(MuxError):
+    pass
+
+
 def list_devices(address: tuple[str, int] = USB_HOST) -> list[dict]:
     with _session(address) as sock:
         response = _exchange(sock, {"MessageType": "ListDevices"}, tag=1)
@@ -123,7 +127,7 @@ def _session(address: tuple[str, int]):
         try:
             sock.connect(address)
         except OSError as error:
-            raise MuxError(
+            raise MuxServiceUnavailable(
                 "Apple Mobile Device Service is not running. Install Apple Devices from the Microsoft Store, then reconnect the iPhone."
             ) from error
         yield sock
