@@ -20,7 +20,7 @@ python -m PyInstaller --noconfirm --clean `
 
 if ($LASTEXITCODE -ne 0) { throw "Building Pane.exe failed" }
 $runtimeCheck = Start-Process -FilePath "$root\dist\Pane.exe" -ArgumentList '--check-runtime' -WindowStyle Hidden -PassThru -Wait
-if ($runtimeCheck.ExitCode -ne 0) { throw "Pane.exe could not load its SSL and USB runtime" }
+if ($runtimeCheck.ExitCode -ne 0) { throw "Pane.exe failed the worker, SSL, USB or loopback runtime check" }
 Write-Host "Built and verified $root\dist\Pane.exe"
 
 # A purchased code-signing certificate. A self-signed certificate does not clear SmartScreen.

@@ -372,6 +372,14 @@ button:active { transform: scale(0.98); }
   width: 100%;
 }
 
+#stop-mirroring {
+  color: #ffd6dc;
+  background: #562b3a;
+  border: 1px solid #974659;
+  box-shadow: none;
+}
+.panel-start [hidden] { display: none; }
+
 .ghost-block {
   width: 100%;
   margin-top: 8px;

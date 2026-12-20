@@ -6,6 +6,8 @@ const detail = document.querySelector("#detail");
 const refresh = document.querySelector("#refresh");
 const screenNote = document.querySelector("#screen-note");
 const showScreen = document.querySelector("#show-screen");
+const stopScreen = document.querySelector("#stop-mirroring");
+const resetHint = document.querySelector("#reset-hint");
 const screenView = document.querySelector("#screen-view");
 const phoneShell = document.querySelector("#phone-shell");
 const placeholderHint = document.querySelector("#placeholder-hint");
@@ -37,6 +39,14 @@ function mirrorPageUrl(screen) {
 
 let selectedUdid = null;
 let screenTimer = 0;
+let screenEpoch = 0;
+let commandPending = false;
+let startRequest = null;
+let recording = false;
+let recordingSaved = null;
+let loadId = 0;
+let phase = "idle";
+let lastStatus = {};
 let lastScreenIosMajor = null;
 let transport = localStorage.getItem("handset-transport") === "wifi" ? "wifi" : "usb";
 let wifiPaired = [];
@@ -93,6 +103,7 @@ placeholderAction.addEventListener("click", (event) => {
   else document.querySelector("#connection-entry")?.click();
 });
 restartScreen.addEventListener("click", () => restartMirror());
+stopScreen.addEventListener("click", () => stopMirror());
 wireRemoteControls();
 
 function toggleRunGuide() {
@@ -104,19 +115,23 @@ function toggleRunGuide() {
 toggleGuide.addEventListener("click", toggleRunGuide);
 
 async function load() {
+  if (commandPending) return;
+  const id = ++loadId;
   refresh.disabled = true;
   detail.hidden = true;
   detail.replaceChildren();
   try {
     const state = await getJson("/api/status");
+    if (id !== loadId) return;
+    lastStatus = state;
     wifiPaired = state.wifi?.paired || [];
     usbConnected = (state.devices || []).length > 0;
     renderStatus(state);
     renderDevices(state.devices || []);
     renderWifi();
-    renderScreen(state.screen);
-    renderPills(state);
+    updateScreen(state.screen);
   } catch (error) {
+    if (id !== loadId) return;
     setPill(pillConnection, "Offline", "bad");
     workspace.dataset.visualState = "error";
     document.querySelector("#connection-entry")?.setAttribute("data-state", "error");
@@ -131,7 +146,7 @@ async function load() {
     statusNote.textContent = error.message;
     statusNote.className = "warn";
   } finally {
-    refresh.disabled = false;
+    if (id === loadId) refresh.disabled = false;
   }
 }
 
@@ -145,15 +160,16 @@ function renderPills(state) {
   const error = state.error || (noDeviceReminder ? "" : screenError);
   const setupRequired = !driver.ready || state.developerMode === false;
   const ready = (connected || overWifi) && !setupRequired && !error;
-  showScreen.disabled = !(connected || overWifi) || setupRequired || phase === "starting" || phase === "running";
-  const visualState = phase === "running" ? "live" : error ? "error" : phase === "starting" ? "connecting" : setupRequired ? "setup" : ready ? "ready" : "disconnected";
+  const busy = phase === "starting" || phase === "stopping";
+  showScreen.disabled = !(connected || overWifi) || setupRequired || busy || phase === "running";
+  const visualState = phase === "running" ? "live" : busy ? "connecting" : error ? "error" : setupRequired ? "setup" : ready ? "ready" : "disconnected";
   workspace.dataset.visualState = visualState;
   appleDevicesStore.hidden = !((visualState === "error" || visualState === "setup") &&
     (state.usbServiceUnavailable || driver.ready === false));
   screenNote.hidden = noDeviceReminder && phase !== "running";
   document.querySelector("#connection-entry")?.setAttribute("data-state", visualState);
   if (phase !== "running") {
-    placeholderTitle.textContent = visualState === "connecting" ? "Connecting…" : visualState === "error" ? "Connection needs attention" : visualState === "setup" ? "Finish setup" : ready ? "Ready to mirror" : "Your iPhone awaits.";
+    placeholderTitle.textContent = busy ? (phase === "stopping" ? "Stopping…" : "Connecting…") : visualState === "error" ? "Connection needs attention" : visualState === "setup" ? "Finish setup" : ready ? "Ready to mirror" : "Your iPhone awaits.";
     placeholderHint.textContent = visualState === "connecting" ? (state.screen?.note || "Keep your iPhone unlocked.") : error || (ready ? "Your device is ready to show on this screen." : !driver.ready ? "Apple Devices is needed to connect." : state.developerMode === false ? "Turn on Developer Mode on your iPhone." : overWifi ? "Choose Wi‑Fi to begin." : "Mirror your screen here over USB or Wi‑Fi.");
     placeholderAction.textContent = ready ? "Start mirroring" : visualState === "error" || visualState === "setup" ? "Connection options" : "Connect iPhone";
     placeholderAction.dataset.mode = ready ? "start" : "connect";
@@ -162,6 +178,8 @@ function renderPills(state) {
   }
   if (state.screen?.phase === "running") {
     setPill(pillConnection, state.screen.transport === "wifi" ? "Mirroring · Wi‑Fi" : "Mirroring", "ok");
+  } else if (phase === "stopping") {
+    setPill(pillConnection, "Stopping…", "warn");
   } else if (error) {
     setPill(pillConnection, "Connection issue", "bad");
   } else if (phase === "starting") {
@@ -238,6 +256,7 @@ function renderDevices(list) {
     selectedUdid = null;
     return;
   }
+  if (!list.some(device => device.udid === selectedUdid)) selectedUdid = null;
   if (list.length === 1) selectedUdid = list[0].udid;
 
   for (const device of list) {
@@ -266,10 +285,12 @@ function renderDevices(list) {
 }
 
 async function openDevice(udid) {
+  const id = loadId;
   detail.hidden = false;
   detail.textContent = "Reading device…";
   try {
     const device = await getJson(`/api/devices/${encodeURIComponent(udid)}`);
+    if (id !== loadId || udid !== selectedUdid) return;
     renderDetail(device);
     window.PaneDock?.layout();
     if (device.info?.DeviceName) {
@@ -278,7 +299,7 @@ async function openDevice(udid) {
       updateIslandLabel();
     }
   } catch (error) {
-    detail.textContent = error.message;
+    if (id === loadId && udid === selectedUdid) detail.textContent = error.message;
   }
 }
 
@@ -307,8 +328,23 @@ function renderDetail(device) {
   if (list.childElementCount) detail.append(list);
 }
 
+function updateScreen(screen, watch = true) {
+  phase = screen.phase;
+  renderScreen(screen);
+  renderPills({ ...lastStatus, screen });
+  window.clearInterval(screenTimer);
+  if (watch && ["starting", "running", "stopping"].includes(phase)) watchScreen();
+}
+
 function renderScreen(screen) {
-  if (!screen) return;
+  const stopping = screen.phase === "stopping";
+  const active = stopping || screen.phase === "starting" || screen.phase === "running";
+  stopScreen.hidden = !active;
+  stopScreen.disabled = stopping;
+  stopScreen.textContent = stopping ? "Stopping…" : screen.phase === "starting" ? "Cancel connection" : "Stop mirroring";
+  resetHint.hidden = screen.phase !== "running";
+  showScreen.hidden = active;
+  refresh.hidden = active;
   if (screen.iosMajor != null) lastScreenIosMajor = screen.iosMajor;
   const mirroring = screen.phase === "running";
   if (mirroring) {
@@ -317,7 +353,7 @@ function renderScreen(screen) {
     remotePanel.hidden = false;
     restartScreen.hidden = false;
     kbToggle.hidden = false;
-    screenNote.textContent = "Mirroring — typing on your keyboard goes to the iPhone.";
+    screenNote.textContent = "Mirroring — use Connection → Stop mirroring to reset a lost connection.";
     screenNote.className = "";
     showScreen.textContent = "Mirroring…";
     showScreen.disabled = true;
@@ -334,17 +370,25 @@ function renderScreen(screen) {
     return;
   }
 
+  if (workspace.classList.contains("is-live")) {
+    keyboard.releaseAll();
+    recording = false;
+    window.PaneDock?.setRecording(false);
+    showToolNote("");
+  }
   workspace.classList.remove("is-live");
+  lastScreenIosMajor = null;
+  restartScreen.disabled = false;
   phoneShell.classList.remove("live", "is-landscape");
   remotePanel.hidden = true;
   restartScreen.hidden = true;
   kbToggle.hidden = true;
   screenView.hidden = true;
-  screenView.src = "about:blank";
+  if (screenView.getAttribute("src") !== "about:blank") screenView.src = "about:blank";
   showScreen.textContent = "Start mirroring";
   showScreen.disabled = false;
 
-  if (screen.phase === "starting") {
+  if (stopping || screen.phase === "starting") {
     screenNote.textContent = screen.note || "Starting stream… keep the iPhone unlocked.";
     screenNote.className = "";
     showScreen.disabled = true;
@@ -360,36 +404,88 @@ function renderScreen(screen) {
   screenNote.className = "";
 }
 
+// Invalidate outstanding discovery, polling and soft-restart callbacks before
+// changing sessions. A late reply must never restore the old iframe or input.
+function beginScreenChange() {
+  commandPending = true;
+  ++loadId;
+  refresh.disabled = false;
+  window.clearInterval(screenTimer);
+  return ++screenEpoch;
+}
+
 async function showPhone() {
-  showScreen.disabled = true;
-  showScreen.textContent = "Connecting…";
+  if (["starting", "running", "stopping"].includes(phase)) return;
+  const epoch = beginScreenChange();
+  updateScreen({ phase: "starting" }, false);
   try {
-    renderScreen(await postJson("/api/screen", { udid: selectedUdid, transport }));
-    watchScreen();
-    load();
+    startRequest = postJson("/api/screen", { udid: selectedUdid, transport }, window.AbortSignal?.timeout(8000));
+    const screen = await startRequest;
+    if (epoch === screenEpoch) updateScreen(screen);
   } catch (error) {
-    screenNote.textContent = error.message;
-    screenNote.className = "warn";
-    showScreen.textContent = "Start mirroring";
-    showScreen.disabled = false;
+    if (epoch === screenEpoch) updateScreen({ phase: "error", error: error.message });
+  } finally {
+    startRequest = null;
+    if (epoch === screenEpoch) commandPending = false;
+  }
+}
+
+async function stopMirror() {
+  if (phase === "stopping") return;
+  const epoch = beginScreenChange();
+  phase = "stopping";
+  stopScreen.disabled = true;
+  if (recording) {
+    stopScreen.textContent = "Saving recording…";
+    // Give the iframe time to download its clip. A frozen frame must not block Stop.
+    await new Promise(resolve => {
+      const timer = window.setTimeout(resolve, 2000);
+      recordingSaved = () => { window.clearTimeout(timer); resolve(); };
+      mirrorMessage("stop-recording");
+    });
+    recordingSaved = null;
+  }
+  updateScreen({ phase: "stopping", note: "Resetting the device connection…" }, false);
+  try {
+    // The Start handler reserves a worker immediately. Serialize a fast Cancel
+    // behind that response so it cannot race ahead of the original POST.
+    if (startRequest) await startRequest.catch(() => {});
+    const screen = await postJson("/api/screen/stop", {}, window.AbortSignal?.timeout(8000));
+    if (epoch !== screenEpoch) return;
+    commandPending = false;
+    updateScreen(screen);
+    if (screen.phase === "idle") load();
+  } catch (error) {
+    if (epoch !== screenEpoch) return;
+    commandPending = false;
+    showToolNote("Could not stop mirroring. " + error.message);
+    stopScreen.disabled = false;
+    stopScreen.textContent = "Retry stop";
+    phase = "unknown";
+    load();
   }
 }
 
 function watchScreen() {
-  window.clearInterval(screenTimer);
-  screenTimer = window.setInterval(async () => {
+  let pending = false;
+  const epoch = screenEpoch;
+  const timer = window.setInterval(async () => {
+    if (pending) return;
+    pending = true;
     try {
       const screen = await getJson("/api/screen");
-      renderScreen(screen);
-      if (screen.phase !== "starting") {
-        window.clearInterval(screenTimer);
-        load();
-      }
+      if (epoch !== screenEpoch || timer !== screenTimer) return;
+      if (screen.phase === phase && phase === "running") return;
+      const changed = screen.phase !== phase;
+      updateScreen(screen);
+      if (changed && screen.phase !== "stopping") load();
     } catch (error) {
-      screenNote.textContent = error.message;
-      window.clearInterval(screenTimer);
+      if (epoch === screenEpoch && timer === screenTimer) screenNote.textContent = error.message;
+    } finally {
+      pending = false;
     }
-  }, 1000);
+  }, phase === "running" ? 2500 : 750);
+  screenTimer = timer;
 }
 
 function row(label, value, ok) {
@@ -409,9 +505,10 @@ async function getJson(url) {
   return body;
 }
 
-async function postJson(url, payload) {
+async function postJson(url, payload, signal) {
   const response = await fetch(url, {
     method: "POST",
+    signal,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -426,14 +523,16 @@ function mirrorMessage(cmd, extra = {}) {
 }
 
 window.addEventListener("message", (e) => {
-  if (e.origin !== window.location.origin) return;
+  if (screenView.hidden || e.source !== screenView.contentWindow || e.origin !== window.location.origin) return;
   if (e.data?.source !== "handset-mirror") return;
   if ("landscape" in e.data) {
     phoneShell.classList.toggle("is-landscape", Boolean(e.data.landscape));
     window.PaneDock?.layout();
   }
   if ("recording" in e.data) {
-    window.PaneDock?.setRecording(Boolean(e.data.recording));
+    recording = Boolean(e.data.recording);
+    window.PaneDock?.setRecording(recording);
+    if (!recording) recordingSaved?.();
   }
   if (typeof e.data.note === "string") showToolNote(e.data.note);
 });
@@ -450,9 +549,11 @@ function showToolNote(text) {
 
 function reloadMirrorIframe() {
   if (screenView.hidden) return;
+  const epoch = screenEpoch;
   const stamp = `t=${Date.now()}`;
   screenView.src = "about:blank";
   requestAnimationFrame(() => {
+    if (screenView.hidden || epoch !== screenEpoch) return;
     const base = mirrorPageUrl({ iosMajor: lastScreenIosMajor });
     const sep = base.includes("?") ? "&" : "?";
     screenView.src = `${base}${sep}${stamp}`;
@@ -460,28 +561,41 @@ function reloadMirrorIframe() {
 }
 
 async function restartMirror() {
+  if (phase !== "running") return;
+  const epoch = screenEpoch;
   restartScreen.disabled = true;
   screenNote.textContent = "Restarting screen… keep the iPhone unlocked.";
   screenNote.className = "";
   try {
-    await postJson("/api/screen/restart", { udid: selectedUdid });
+    const result = await postJson("/api/screen/restart", { udid: selectedUdid });
+    if (epoch !== screenEpoch || phase !== "running") return;
+    if (result.error) throw new Error(result.error);
+    if (result.phase && result.phase !== "running") {
+      updateScreen(result);
+      load();
+      return;
+    }
     await new Promise((r) => setTimeout(r, 1500));
+    if (epoch !== screenEpoch || phase !== "running") return;
     reloadMirrorIframe();
     screenNote.textContent = "Restart sent — waiting for picture…";
     window.setTimeout(() => {
-      if (workspace.classList.contains("is-live")) {
-        screenNote.textContent = "Mirroring — use Restart screen if the picture stays black.";
+      if (epoch === screenEpoch && phase === "running") {
+        screenNote.textContent = "Still no picture? Stop mirroring, then start again.";
       }
     }, 4000);
   } catch (error) {
-    screenNote.textContent = error.message;
-    screenNote.className = "warn";
+    if (epoch === screenEpoch && phase === "running") {
+      screenNote.textContent = error.message;
+      screenNote.className = "warn";
+    }
   } finally {
-    restartScreen.disabled = false;
+    if (epoch === screenEpoch) restartScreen.disabled = false;
   }
 }
 
 async function mirrorPost(path, payload) {
+  if (phase !== "running") return;
   try {
     await fetch(`${MIRROR_API}${path}`, {
       method: "POST",
@@ -696,7 +810,7 @@ function wireRemoteControls() {
 
 window.PaneActions = {
   gesture, swipe, mirrorMessage, mirrorPost, syncClipboard, setKeyboard,
-  toggleFullscreen, setCompact, load, showPhone, restartMirror,
+  toggleFullscreen, setCompact, load, showPhone, restartMirror, stopMirror,
   refreshAirPlayUi, enableAirPlay, postWindow, toggleRunGuide,
 };
 

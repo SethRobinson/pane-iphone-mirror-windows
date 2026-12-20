@@ -10,7 +10,7 @@ from unittest.mock import patch
 from handset import airplay, device, mux
 from handset.airplay import airplay_status
 from handset.clipboard import clipboard_from_device
-from handset.screen import _parse_ios_major
+from handset.screen_worker import _parse_ios_major
 from handset.wifi import _skip_adapter
 from handset.window import ALLOWED_ACTIONS, window_action
 

@@ -41,9 +41,17 @@ class _DroppingQueue(asyncio.Queue):
 class PaneStreamServer(ScreenStreamServer):
     _touch_rotation = 0
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, on_listening=None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._on_listening = on_listening
         self._hid_queue = _DroppingQueue(maxsize=HID_QUEUE_LIMIT)
+
+    async def _stall_watchdog(self) -> None:
+        # The pinned upstream starts this task only after binding its HTTP
+        # listener. Do not let the proxy send credentials during preflight.
+        if self._on_listening is not None:
+            self._on_listening()
+        await super()._stall_watchdog()
 
     def _refuse_request(self, headers: dict[str, str]) -> Optional[bytes]:
         """Tighter than upstream: Host must be this server, and ``Origin: null`` is refused.

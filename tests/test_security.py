@@ -291,6 +291,27 @@ class ServerSecurityTests(unittest.TestCase):
             status, _, _ = self.request(method, "/api/screen", self.signed())
             self.assertEqual(status, 501, method)
 
+    def test_stop_screen_requires_authorized_json_post(self) -> None:
+        path = "/api/screen/stop"
+        json_type = ("Content-Type", "application/json")
+        with patch.object(srv, "stop_screen", return_value={"phase": "stopping"}) as stop:
+            status, _, _ = self.request("POST", path, [("Origin", self.origin), json_type], b"{}")
+            self.assertEqual(status, 401)
+            status, _, _ = self.request("GET", path, self.signed())
+            self.assertEqual(status, 404)
+            status, _, _ = self.request("POST", path, self.signed(("Origin", "https://attacker.example"), json_type), b"{}")
+            self.assertEqual(status, 403)
+            status, _, _ = self.request("POST", path, self.signed(("Origin", self.origin)), b"{}")
+            self.assertEqual(status, 415)
+            status, _, _ = self.post_json(path, [])
+            self.assertEqual(status, 400)
+            stop.assert_not_called()
+
+            status, _, body = self.post_json(path, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"phase": "stopping"})
+            stop.assert_called_once_with()
+
     # ----- 6. Mirror proxy -----
 
     def test_proxy_allowed_routes_carry_upstream_auth_only(self) -> None:
@@ -312,7 +333,7 @@ class ServerSecurityTests(unittest.TestCase):
     def test_proxy_only_while_screen_server_runs(self) -> None:
         # If Pane's screen server is not up, another program may hold 8766:
         # it must get neither the password nor the user's touches and keys.
-        for phase in ("idle", "starting", "error"):
+        for phase in ("idle", "starting", "stopping", "error"):
             type(self).screen = {"phase": phase}
             for method, path in (("GET", "/mirror/codec"), ("GET", "/mirror/stream.bin")):
                 status, _, body = self.request(method, path, self.signed())

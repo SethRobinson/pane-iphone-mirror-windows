@@ -18,11 +18,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from handset import security
-from handset.clipboard import clipboard_from_device, clipboard_to_device
 from handset.device import read_handset, snapshot
 from handset.mux import MuxError
 from handset.airplay import airplay_enabled, airplay_status, enable_airplay, start_airplay_receiver
-from handset.screen import restart_screen, screen_status, start_screen
+from handset.screen import (
+    clipboard_from_device, clipboard_to_device, restart_screen, screen_status,
+    shutdown_screen, start_screen, stop_screen,
+)
 from handset.wifi import pair_for_wifi, wifi_discovery_snapshot, wifi_paired_udids
 from handset.window import ALLOWED_ACTIONS, window_action
 
@@ -264,6 +266,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "Send a JSON object."}, status=400)
             return
         udid = payload.get("udid") if isinstance(payload.get("udid"), str) else None
+        if path == "/api/screen/stop":
+            self._json(stop_screen())
+            return
         if path == "/api/screen/restart":
             self._json(restart_screen(udid))
             return
@@ -533,7 +538,10 @@ def main() -> None:
     link = security.bootstrap_url(HOST, PORT, security.issue_bootstrap(ttl=600))
     print(f"Handset listening on http://{HOST}:{PORT}", flush=True)
     print(f"Open this link within 10 minutes (it works once): {link}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        shutdown_screen()
 
 
 if __name__ == "__main__":

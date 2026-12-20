@@ -9,7 +9,7 @@ const KNOWN_IOS_MAJOR = (() => {
 const NO_PICTURE_IOS26 =
   "Live video needs iOS 27 or later. This iPhone can connect, but it does not send a picture on this iOS version.";
 const NO_PICTURE_UNKNOWN =
-  "No picture yet. Keep the iPhone unlocked and press Restart screen. If this phone is on iOS 26 or older, Apple does not send live video until iOS 27.";
+  "No picture yet. Keep the iPhone unlocked and try Restart screen. If disconnected, choose Stop mirroring and start again. Video requires iOS 27 or later.";
 const canvas = document.getElementById("c");
 const ctx = canvas.getContext("2d");
 const statusEl = document.getElementById("mirror-status");
@@ -255,6 +255,8 @@ window.addEventListener("message", (e) => {
     savePicture();
   } else if (d.cmd === "record") {
     toggleRecording();
+  } else if (d.cmd === "stop-recording" && recorder?.state === "recording") {
+    recorder.stop();
   }
 });
 
@@ -499,7 +501,7 @@ async function run(generation) {
     }
   }
   if (!resp || generation !== runGeneration) {
-    setStatus("Cannot reach the video stream. Press Restart screen.", "warn");
+    setStatus("Cannot reach the video stream. Stop mirroring and start again.", "warn");
     return;
   }
 
@@ -586,7 +588,7 @@ async function run(generation) {
     }
   }
   if (generation === runGeneration) {
-    setStatus("Stream ended — press Restart screen", "warn");
+    setStatus("Stream ended. Stop mirroring and start again.", "warn");
   }
 }
 

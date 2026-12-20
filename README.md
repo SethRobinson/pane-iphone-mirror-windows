@@ -117,6 +117,9 @@ iPhone ── USB or Wi-Fi ──▶ Pane ──▶ window (video + input)
 
 ## FAQ
 
+**How do I reconnect if the picture freezes or the phone disconnects?**
+Open the connection indicator at the top of the window. **Restart screen** refreshes video on the current connection. For a full reset, choose **Stop mirroring** (or **Cancel connection** during startup). Wait for **Start mirroring** to return. Reconnect and unlock the iPhone, select **Cable** or **Wi-Fi**, then choose **Rescan devices** if needed and **Start mirroring**. Pairing is preserved.
+
 **Does it work on iOS 26?**
 No picture. iOS 27 is the minimum for video. Older versions can connect and may accept input, but they do not send frames.
 

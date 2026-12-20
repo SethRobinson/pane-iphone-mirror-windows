@@ -23,7 +23,6 @@
         <button type="button" class="ghost" id="toggle-compact" title="Compact window layout">Compact</button>
         <button type="button" class="ghost" id="open-audio" title="AirPlay audio to PC">Audio</button>
         <button type="button" class="ghost" id="toggle-guide" aria-expanded="false" aria-controls="run-guide">How to run</button>
-        <button type="button" class="ghost" id="refresh" title="Refresh connection">Refresh</button>
         <button type="button" class="ghost ghost-icon" id="win-min" title="Minimize window" aria-label="Minimize window"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4 10h12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
         <button type="button" class="ghost ghost-icon" id="win-close" title="Close window" aria-label="Close window"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
       </nav>
@@ -107,7 +106,10 @@
               <button type="button" class="ctl ctl-sm" id="wifi-pair">Set up Wi‑Fi</button>
             </div>
             <button type="button" class="primary primary-block" id="show-screen">Start mirroring</button>
-            <button type="button" class="ghost ghost-block" id="restart-screen" hidden>Restart screen</button>
+            <button type="button" class="ghost ghost-block" id="refresh">Rescan devices</button>
+            <button type="button" class="primary primary-block" id="stop-mirroring" title="Close the stream and reset the device connection" hidden>Stop mirroring</button>
+            <button type="button" class="ghost ghost-block" id="restart-screen" title="Refresh video on the current connection" hidden>Restart screen</button>
+            <p class="control-hint" id="reset-hint" hidden>Lost the connection? Stop mirroring to reset it, then start again.</p>
             <button type="button" class="ghost ghost-block kb-toggle" id="kb-toggle" aria-pressed="true" hidden>⌨ Keyboard → iPhone: On</button>
             <p class="control-hint" id="control-hint">Drag up from the bottom edge for Home; pause before letting go for the app switcher. While mirroring, typing goes straight to the iPhone.</p>
           </section>

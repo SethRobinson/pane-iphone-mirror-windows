@@ -1,39 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Xcode's device screen, on Windows.
-
-After Trust, iOS 17.4+ exposes CoreDeviceProxy over the USB service broker,
-or RemotePairing over Wi-Fi once paired for it. Either tunnel carries a
-display service. The phone then sends the screen as HEVC video. The browser
-decodes it.
-"""
+"""One disposable iPhone connection at a time, independent of Pane's window."""
 
 from __future__ import annotations
 
-import asyncio
+import http.client
+import logging
+import multiprocessing
 import threading
+from contextlib import ExitStack
 
-from handset.device import developer_mode_enabled, product_version
-from handset.mux import MuxError, list_devices
+from handset.screen_worker import run_worker
 from handset.security import UPSTREAM_PASSWORD, upstream_authorization
-from handset.wifi import wifi_paired_udids, wifi_tunnel
 
-DEVELOPER_MODE_MESSAGE = (
-    "The picture stays black because Developer Mode is off. On the iPhone open Settings, "
-    "Privacy & Security, Developer Mode, turn it on, and let the phone restart. After it boots, "
-    "unlock it, tap Turn On, then press Show screen again."
-)
-
-MIN_IOS_MAJOR_FOR_VIDEO = 27
-
-IOS_VIDEO_VERSION_MESSAGE = (
-    "Live video mirroring needs iOS 27 or later. This iPhone does not send a display video "
-    "stream on older iOS — control can still work, but the preview stays black. Update to iOS 27+ "
-    "for a picture."
-)
-
-VIEW_URL = "http://127.0.0.1:8766/"
+# Give the display service time to release its session normally. The transport
+# can hang indefinitely when a phone vanishes, even during asyncio shutdown.
+_STOP_GRACE = 10
 _LOCK = threading.Lock()
-_STATE = {
+_IDLE = {
     "phase": "idle",
     "udid": None,
     "url": None,
@@ -43,6 +26,8 @@ _STATE = {
     "productVersion": None,
     "iosMajor": None,
 }
+_STATE = dict(_IDLE)
+_active: _Session | None = None
 
 
 def screen_status() -> dict:
@@ -50,221 +35,148 @@ def screen_status() -> dict:
         return dict(_STATE)
 
 
-def restart_screen(udid: str | None = None) -> dict:
-    """Nudge the device encoder and keep the HTTP stream on 8766 alive."""
-    import http.client
-
-    chosen = (udid or "").strip() or _STATE.get("udid") or _only_udid()
-    with _LOCK:
-        running = _STATE.get("phase") == "running"
-    # Only Pane's own screen server gets the password; see server._proxy_mirror.
-    for path in ("/restart", "/pli") if running else ():
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", 8766, timeout=20)
-            conn.request("POST", path, body=b"", headers={"Authorization": upstream_authorization()})
-            response = conn.getresponse()
-            response.read()
-            conn.close()
-        except OSError:
-            continue
-    if running:
-        return _set(note="Stream restarted. If the picture is still black, press Restart screen again.")
-    if chosen:
-        return start_screen(chosen, _STATE.get("transport") or "auto")
-    return _set(error="Connect the iPhone first, then start mirroring.")
-
-
 def start_screen(udid: str | None, transport: str = "auto") -> dict:
-    usb = _usb_udids()
-    wifi = wifi_paired_udids()
-    chosen = (udid or "").strip() or _only_udid(usb, wifi, transport)
-    if not chosen:
-        if transport == "wifi":
-            return _set(phase="idle", udid=None, url=None, error="Set up Wi-Fi once with the cable plugged in.")
-        return _set(phase="idle", udid=None, url=None, error="Connect the iPhone first.")
-
-    if transport == "auto":
-        transport = "usb" if chosen in usb else "wifi"
-    if transport == "usb" and chosen not in usb:
-        return _set(phase="error", udid=chosen, url=None, error="The iPhone is not on the cable. Plug it in or choose Wi-Fi.")
-    if transport == "wifi" and chosen not in wifi:
-        return _set(phase="error", udid=chosen, url=None, error="Set up Wi-Fi once with the cable plugged in.")
-    if transport == "wifi" and chosen in usb:
-        return _set(
-            phase="error",
-            udid=chosen,
-            url=None,
-            error=(
-                "The iPhone is still plugged in, so it is not announcing itself on Wi-Fi. "
-                "Choose Cable and press Start mirroring. For Wi-Fi, unplug the cable, keep the phone unlocked "
-                "on the same Wi-Fi, then start again."
-            ),
-            transport="wifi",
-        )
-    if transport == "usb" and developer_mode_enabled(chosen) is False:
-        return _set(phase="error", udid=chosen, url=None, error=DEVELOPER_MODE_MESSAGE)
-
-    product_ver = product_version(chosen) if chosen in usb else None
-    ios_major = _parse_ios_major(product_ver)
-    if ios_major is not None and ios_major < MIN_IOS_MAJOR_FOR_VIDEO:
-        return _set(
-            phase="error",
-            udid=chosen,
-            url=None,
-            error=IOS_VIDEO_VERSION_MESSAGE,
-            transport=transport,
-            productVersion=product_ver,
-            iosMajor=ios_major,
-        )
-
+    global _active
     with _LOCK:
-        if _STATE["phase"] in {"starting", "running"} and _STATE["udid"] == chosen:
-            return dict(_STATE)
-        note = "Looking for the iPhone on Wi-Fi…" if transport == "wifi" else None
-        _STATE.update(
-            phase="starting",
-            udid=chosen,
-            url=None,
-            error=None,
-            note=note,
-            transport=transport,
-            productVersion=product_ver,
-            iosMajor=ios_major,
-        )
-    threading.Thread(target=_run, args=(chosen, transport), name="handset-screen", daemon=True).start()
-    return screen_status()
-
-
-def _run(udid: str, transport: str) -> None:
-    try:
-        asyncio.run(_serve(udid, transport))
-        _set(phase="idle", udid=udid, url=None, error="The screen stream stopped.")
-    except Exception as error:
-        _set(phase="error", udid=udid, url=None, error=_plain(error))
-
-
-DISPLAY_SERVICE = "com.apple.coredevice.displayservice"
-
-
-def _open_tunnel(udid: str, transport: str):
-    if transport == "wifi":
-        return wifi_tunnel(udid)
-    from pymobiledevice3.remote.rsd_tunnel import PreferredRsdTunnel
-
-    return PreferredRsdTunnel(serial=udid, autopair=True)
-
-
-async def _serve(udid: str, transport: str) -> None:
-    from handset.stream import PaneStreamServer
-    from pymobiledevice3.services.mobile_image_mounter import auto_mount
-
-    for attempt in range(2):
-        async with _open_tunnel(udid, transport) as rsd:
-            if DISPLAY_SERVICE in (rsd.peer_info or {}).get("Services", {}):
-                await _stream(rsd, udid, PaneStreamServer)
-                return
-            if attempt:
-                raise RuntimeError(
-                    "The developer image mounted, but the iPhone still offers no display service. "
-                    "Unplug it, plug it back in, and press Show screen again."
-                )
-            _set(note="Mounting the developer image on the iPhone. This downloads it the first time.")
-            await auto_mount(rsd)
-
-
-async def _stream(rsd, udid: str, ScreenStreamServer) -> None:
-    from pymobiledevice3.remote.core_device.display_service import is_media_in_use_error
-
-    server = ScreenStreamServer(
-        rsd,
-        bind="127.0.0.1",
-        http_port=8766,
-        # Every request to 8766 must carry this launch's password. Pane's proxy
-        # adds it; web pages cannot.
-        password=UPSTREAM_PASSWORD,
-        audio_default_on=False,
-    )
-
-    async def _eager_video_only() -> None:
-        # Windows cannot decode AAC-ELD; skip eager audio so logs stay clean and
-        # the display tunnel still comes up for /codec and /stream.bin.
-        try:
-            await server._ensure_fresh_stream(force=False)
-        except Exception as error:
-            if is_media_in_use_error(error):
-                raise
-            import logging
-
-            logging.getLogger(__name__).warning(
-                "eager video start failed (will retry on /codec)",
-                exc_info=True,
-            )
-
-    server._eager_stream_start = _eager_video_only
-    from handset.clipboard import bind_tunnel
-
-    bind_tunnel(asyncio.get_running_loop(), rsd)
-    _set(phase="running", udid=udid, url=VIEW_URL, error=None, note=None)
-    try:
-        await server.serve()
-    finally:
-        bind_tunnel(None, None)
-
-
-def _usb_udids() -> list[str]:
-    try:
-        return [device["udid"] for device in list_devices()]
-    except MuxError:
-        return []
-
-
-def _parse_ios_major(version: str | None) -> int | None:
-    if not version:
-        return None
-    token = version.strip().split("-", 1)[0].split(" ", 1)[0]
-    head = token.split(".", 1)[0]
-    try:
-        return int(head)
-    except ValueError:
-        return None
-
-
-def _only_udid(usb: list[str] | None = None, wifi: list[str] | None = None, transport: str = "auto") -> str | None:
-    usb = _usb_udids() if usb is None else usb
-    wifi = wifi_paired_udids() if wifi is None else wifi
-    if transport != "wifi" and len(usb) == 1:
-        return usb[0]
-    if transport != "usb" and len(wifi) == 1:
-        return wifi[0]
-    return None
-
-
-def _set(**values) -> dict:
-    with _LOCK:
-        _STATE.update(values)
+        if _active is None:
+            session = _Session(udid, transport)
+            session.start()
+            _active = session
+            _STATE.update(_IDLE, phase="starting", udid=udid, transport=transport)
         return dict(_STATE)
 
 
-def _plain(error: Exception) -> str:
-    text = str(error).strip() or type(error).__name__
-    name = type(error).__name__
-    lower = text.lower()
-    if "ios 27" in lower or "screen streaming isn't possible" in lower or "does not send" in lower:
-        return IOS_VIDEO_VERSION_MESSAGE
-    if name == "WifiNotFoundError":
-        return text
-    if name in {"ConnectionFailedToUsbmuxdError", "MuxError"} or "27015" in text or "usbmux" in text.lower():
-        return "Apple Mobile Device Service is not running. Install Apple Devices, reconnect the iPhone, and tap Trust."
-    if name == "UserspaceTunnelUnavailableError":
-        return "This phone did not open the display tunnel. It needs iOS 17.4 or later, Trust, and Developer Mode."
-    if "CoreDeviceProxy" in text or name == "InvalidServiceError":
-        return "The phone did not offer its display tunnel. Turn on Developer Mode, unlock the phone, and tap Trust."
-    if name == "DeviceNotFoundError":
-        return "The iPhone is not on the cable. Plug it in, unlock it, and press Show screen again."
-    if name in {"DeveloperModeIsNotEnabledError", "DeveloperModeError"}:
-        return DEVELOPER_MODE_MESSAGE
-    if "PasswordProtected" in text or "locked" in text.lower():
-        return "Unlock the iPhone and keep it unlocked, then press Show screen again."
-    if "PairingDialog" in text or "Trust" in text:
-        return "Unlock the iPhone and tap Trust, then show the screen again."
-    return text
+def stop_screen() -> dict:
+    """Block proxy traffic immediately. Never wait for a device in the HTTP handler."""
+    with _LOCK:
+        if _active is None:
+            _STATE.update(_IDLE)
+        else:
+            _STATE.update(phase="stopping", url=None, note="Resetting the device connection...")
+            _active.stop.set()
+        return dict(_STATE)
+
+
+def shutdown_screen() -> None:
+    stop_screen()
+    with _LOCK:
+        session = _active
+    if session is not None:
+        session.join(_STOP_GRACE + 2)
+
+
+class _Session(threading.Thread):
+    def __init__(self, udid: str | None, transport: str) -> None:
+        super().__init__(name="handset-screen", daemon=True)
+        self.udid, self.transport = udid, transport
+        self.stop = threading.Event()
+        self.clipboard_lock = threading.Lock()
+        self.clipboard = None
+
+    def run(self) -> None:
+        global _active
+        try:
+            result = self._supervise()
+        except Exception:
+            logging.exception("Screen worker failed")
+            result = {"phase": "error", "error": "Could not run mirroring. Try starting again."}
+        with _LOCK:
+            # The old worker must be gone before a new one can bind 8766.
+            if _active is self:
+                _active = None
+                _STATE.update(_IDLE)
+                if not self.stop.is_set():
+                    _STATE.update(result)
+
+    def _supervise(self) -> dict:
+        ctx = multiprocessing.get_context("spawn")
+        with ExitStack() as resources:
+            control, events = ctx.Pipe()
+            self.clipboard, requests = ctx.Pipe()
+            for pipe in (control, events, self.clipboard, requests):
+                resources.enter_context(pipe)
+            if self.stop.is_set():
+                return {}
+            # The launch password travels in the private spawn pipe, never argv.
+            worker = ctx.Process(
+                name="pane-mirror", target=run_worker, daemon=True,
+                args=(events, requests, self.udid, self.transport, UPSTREAM_PASSWORD),
+            )
+            worker.start()
+            events.close()
+            requests.close()
+            try:
+                while not self.stop.is_set():
+                    if not control.poll(0.1):
+                        continue
+                    update = control.recv()
+                    if update.get("phase") in ("idle", "error"):
+                        return update
+                    with _LOCK:
+                        if not self.stop.is_set():
+                            _STATE.update(update)
+                            if update.get("phase") == "stopping":
+                                self.stop.set()
+                control.send("stop")
+            except (EOFError, OSError):
+                pass
+            finally:
+                worker.join(_STOP_GRACE)
+                if worker.is_alive():
+                    logging.warning("Screen worker did not shut down in time, resetting it")
+                    worker.terminate()
+                    worker.join()
+                worker.close()
+        return {"phase": "error", "error": "The screen stream stopped. Start mirroring again."}
+
+
+def restart_screen(udid: str | None = None) -> dict:
+    """Refresh a live video stream. A late refresh must never start a new session."""
+    with _LOCK:
+        session = _active
+    succeeded = False
+    for path in ("/restart", "/pli"):
+        with _LOCK:
+            if _active is not session or _STATE["phase"] != "running":
+                return dict(_STATE)
+        conn = http.client.HTTPConnection("127.0.0.1", 8766, timeout=5)
+        try:
+            conn.request("POST", path, body=b"", headers={"Authorization": upstream_authorization()})
+            response = conn.getresponse()
+            response.read()
+            if 200 <= response.status < 300:
+                succeeded = True
+        except (OSError, http.client.HTTPException):
+            continue
+        finally:
+            conn.close()
+    with _LOCK:
+        result = dict(_STATE)
+        if _active is session and result["phase"] == "running" and not succeeded:
+            result["error"] = "The stream did not respond. Stop mirroring, then start again."
+        return result
+
+
+def _clipboard_request(direction: str, text: str | None = None) -> dict:
+    # Separate from stop/status so a busy pasteboard can never block a reset.
+    with _LOCK:
+        session = _active
+    if session is None:
+        return {"ok": False, "error": "Start mirroring first."}
+    with session.clipboard_lock:
+        with _LOCK:
+            if session is not _active or _STATE["phase"] != "running":
+                return {"ok": False, "error": "Start mirroring first."}
+        try:
+            session.clipboard.send((direction, text))
+            return session.clipboard.recv()
+        except (EOFError, OSError):
+            return {"ok": False, "error": "The screen connection closed."}
+
+
+def clipboard_from_device() -> dict:
+    return _clipboard_request("from-device")
+
+
+def clipboard_to_device(text: str | None = None) -> dict:
+    return _clipboard_request("to-device", text)

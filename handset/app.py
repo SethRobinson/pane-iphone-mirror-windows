@@ -23,6 +23,7 @@ from pathlib import Path
 
 from handset import logs, security
 from handset.airplay import airplay_enabled, start_airplay_receiver, stop_airplay_receiver
+from handset.screen import shutdown_screen
 from handset.server import HOST, PORT, Handler, SingleServer
 from handset.window import set_profile_dir, start_caption_stripper
 
@@ -177,6 +178,7 @@ def main() -> None:
     _remove_launch_key()
     stop_airplay_receiver()
     server.shutdown()
+    shutdown_screen()
     os._exit(0)
 
 

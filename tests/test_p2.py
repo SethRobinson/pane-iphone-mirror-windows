@@ -287,7 +287,9 @@ class ScreenRestartTests(unittest.TestCase):
     def test_restart_sends_password_only_to_a_running_screen_server(self) -> None:
         from handset import screen
 
-        for phase, expected_posts in (("idle", []), ("error", []), ("starting", []), ("running", ["/restart", "/pli"])):
+        for phase, expected_posts in (
+            ("idle", []), ("error", []), ("starting", []), ("stopping", []), ("running", ["/restart", "/pli"]),
+        ):
             posts = []
 
             class Conn:
@@ -298,7 +300,7 @@ class ScreenRestartTests(unittest.TestCase):
                     posts.append(path)
 
                 def getresponse(self):
-                    return SimpleNamespace(read=lambda: b"ok")
+                    return SimpleNamespace(status=200, read=lambda: b"ok")
 
                 def close(self) -> None:
                     pass
@@ -307,11 +309,23 @@ class ScreenRestartTests(unittest.TestCase):
             with (
                 patch.dict(screen._STATE, state),
                 patch("http.client.HTTPConnection", Conn),
-                patch.object(screen, "start_screen", return_value={}),
-                patch.object(screen, "_set", return_value={}),
+                patch.object(screen, "start_screen") as start,
             ):
                 screen.restart_screen("u")
+                start.assert_not_called()
             self.assertEqual(posts, expected_posts, phase)
+
+    def test_failed_refresh_recommends_a_reset(self) -> None:
+        from handset import screen
+
+        with (
+            patch.dict(screen._STATE, phase="running"),
+            patch("http.client.HTTPConnection") as conn,
+        ):
+            conn.return_value.getresponse.side_effect = [OSError(), SimpleNamespace(status=503, read=lambda: b"")]
+            self.assertIn("Stop mirroring", screen.restart_screen()["error"])
+            self.assertEqual(conn.return_value.close.call_count, 2)
+            self.assertIsNone(screen.screen_status()["error"])
 
 
 if __name__ == "__main__":

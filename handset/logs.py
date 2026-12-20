@@ -75,9 +75,9 @@ class _LogWriter(io.TextIOBase):
             self.write(pending + "\n")
 
 
-def setup(directory: Path) -> logging.Handler:
+def setup(directory: Path, filename: str = "pane.log") -> logging.Handler:
     directory.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(directory / "pane.log", maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding="utf-8")
+    handler = RotatingFileHandler(directory / filename, maxBytes=MAX_BYTES, backupCount=BACKUPS, encoding="utf-8")
     handler.setFormatter(logging.Formatter(FORMAT))
     handler.addFilter(RedactBodies())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
