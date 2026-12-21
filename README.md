@@ -5,7 +5,8 @@
 <h1 align="center">Pane</h1>
 
 <p align="center">
-  <b>Mirror and control an iPhone from Windows.</b>
+  <b>Mirror and control an iPhone from Windows.</b><br>
+  <b>Build from source to use this fork's changes. The download link points to the upstream release.</b>
 </p>
 
 <p align="center">
