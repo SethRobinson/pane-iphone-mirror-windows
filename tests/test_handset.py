@@ -5,17 +5,39 @@ from __future__ import annotations
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from handset import airplay, device, mux
 from handset.airplay import airplay_status
 from handset.clipboard import clipboard_from_device
-from handset.screen_worker import _parse_ios_major
+from handset.screen_worker import _open_tunnel, _parse_ios_major
 from handset.wifi import _skip_adapter
 from handset.window import ALLOWED_ACTIONS, window_action
 
 
 class UsbServiceStatusTests(unittest.TestCase):
+    def test_cable_tunnel_never_falls_back_to_the_network_alias(self) -> None:
+        lockdown = AsyncMock()
+        with (
+            patch("pymobiledevice3.lockdown.create_using_usbmux", return_value=lockdown) as connect,
+            patch("pymobiledevice3.remote.tunnel_service.CoreDeviceTunnelProxy.create", side_effect=OSError),
+        ):
+            tunnel = _open_tunnel("phone", "usb")
+            with self.assertRaises(OSError):
+                asyncio.run(tunnel.provider_factory())
+        connect.assert_awaited_once_with(serial="phone", connection_type="USB")
+        lockdown.close.assert_awaited_once()
+
+    def test_network_alias_is_not_a_cable_or_a_duplicate_device(self) -> None:
+        def device_entry(kind, number):
+            return {"MessageType": "Attached", "DeviceID": number,
+                    "Properties": {"SerialNumber": "phone", "ConnectionType": kind}}
+        records = [device_entry("Network", 1)]
+        with patch.object(mux, "_session"), patch.object(mux, "_exchange", return_value={"DeviceList": records}):
+            self.assertEqual(mux.list_devices(), [])
+            records.append(device_entry("USB", 2))
+            self.assertEqual(mux.list_devices(), [{"udid": "phone", "connection": "USB", "deviceId": 2}])
+
     def test_unreachable_usb_service_is_distinct_from_other_mux_errors(self) -> None:
         with (
             patch.object(device, "driver_status", return_value={"ready": True}),

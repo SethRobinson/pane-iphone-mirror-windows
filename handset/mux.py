@@ -33,19 +33,19 @@ class MuxServiceUnavailable(MuxError):
 def list_devices(address: tuple[str, int] = USB_HOST) -> list[dict]:
     with _session(address) as sock:
         response = _exchange(sock, {"MessageType": "ListDevices"}, tag=1)
-    devices = []
+    # Apple's mux can advertise a Network alias alongside the physical USB
+    # device, even after unplugging it. Wi-Fi uses RemotePairing separately.
+    devices = {}
     for item in response.get("DeviceList") or []:
         if item.get("MessageType") != "Attached":
             continue
         props = item.get("Properties") or {}
-        devices.append(
-            {
-                "udid": props.get("SerialNumber") or "",
-                "connection": props.get("ConnectionType") or "USB",
-                "deviceId": item.get("DeviceID"),
-            }
-        )
-    return [device for device in devices if device["udid"] and device["deviceId"] is not None]
+        if props.get("ConnectionType", "USB") != "USB":
+            continue
+        udid = props.get("SerialNumber")
+        if udid and item.get("DeviceID") is not None:
+            devices[udid] = {"udid": udid, "connection": "USB", "deviceId": item["DeviceID"]}
+    return list(devices.values())
 
 
 @contextmanager

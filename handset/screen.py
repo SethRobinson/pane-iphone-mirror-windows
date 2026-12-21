@@ -9,12 +9,13 @@ import multiprocessing
 import threading
 from contextlib import ExitStack
 
-from handset.screen_worker import run_worker
+from handset.screen_worker import _usb_udids, run_worker
 from handset.security import UPSTREAM_PASSWORD, upstream_authorization
 
 # Give the display service time to release its session normally. The transport
 # can hang indefinitely when a phone vanishes, even during asyncio shutdown.
 _STOP_GRACE = 10
+_USB_RETRY_DELAYS = (1, 2)
 _LOCK = threading.Lock()
 _IDLE = {
     "phase": "idle",
@@ -76,7 +77,7 @@ class _Session(threading.Thread):
     def run(self) -> None:
         global _active
         try:
-            result = self._supervise()
+            result = self._run_session()
         except Exception:
             logging.exception("Screen worker failed")
             result = {"phase": "error", "error": "Could not run mirroring. Try starting again."}
@@ -88,7 +89,22 @@ class _Session(threading.Thread):
                 if not self.stop.is_set():
                     _STATE.update(result)
 
-    def _supervise(self) -> dict:
+    def _run_session(self) -> dict:
+        # Retry only a previously live USB session. An explicit stop, a
+        # missing phone or an authorization failure must not trigger a start.
+        for delay in (*_USB_RETRY_DELAYS, None):
+            result = self._supervise()
+            if result is not None:
+                return result
+            if self.transport != "usb" or self.stop.is_set():
+                return {}
+            if delay is None:
+                break
+            if self.stop.wait(delay) or self.udid not in _usb_udids():
+                return {}
+        return {"phase": "error", "error": "USB connection keeps dropping. Check the cable and start again."}
+
+    def _supervise(self) -> dict | None:
         ctx = multiprocessing.get_context("spawn")
         with ExitStack() as resources:
             control, events = ctx.Pipe()
@@ -105,6 +121,8 @@ class _Session(threading.Thread):
             worker.start()
             events.close()
             requests.close()
+            live = False
+            disconnected = False
             try:
                 while not self.stop.is_set():
                     if not control.poll(0.1):
@@ -112,21 +130,37 @@ class _Session(threading.Thread):
                     update = control.recv()
                     if update.get("phase") in ("idle", "error"):
                         return update
+                    if update.get("phase") == "stopping":
+                        disconnected = True
+                        break
                     with _LOCK:
                         if not self.stop.is_set():
                             _STATE.update(update)
-                            if update.get("phase") == "stopping":
-                                self.stop.set()
-                control.send("stop")
+                            if update.get("phase") == "running":
+                                live = True
+                                self.udid, self.transport = _STATE["udid"], _STATE["transport"]
             except (EOFError, OSError):
                 pass
             finally:
+                with _LOCK:
+                    if (live or disconnected) and not self.stop.is_set():
+                        if live and self.transport == "usb":
+                            _STATE.update(phase="starting", url=None, note="USB connection lost. Reconnecting…")
+                        else:
+                            _STATE.update(phase="stopping", url=None, note="Closing the connection…")
+                if self.stop.is_set() or disconnected:
+                    try:
+                        control.send("stop")
+                    except (EOFError, OSError):
+                        pass
                 worker.join(_STOP_GRACE)
                 if worker.is_alive():
                     logging.warning("Screen worker did not shut down in time, resetting it")
                     worker.terminate()
                     worker.join()
                 worker.close()
+        if live:
+            return None
         return {"phase": "error", "error": "The screen stream stopped. Start mirroring again."}
 
 

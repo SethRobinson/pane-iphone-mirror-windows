@@ -131,7 +131,7 @@ def developer_mode_enabled(udid: str) -> bool | None:
     async def check() -> bool:
         from pymobiledevice3.lockdown import create_using_usbmux
 
-        lockdown = await create_using_usbmux(serial=udid, autopair=False)
+        lockdown = await create_using_usbmux(serial=udid, autopair=False, connection_type="USB")
         try:
             return bool(await lockdown.get_developer_mode_status())
         finally:

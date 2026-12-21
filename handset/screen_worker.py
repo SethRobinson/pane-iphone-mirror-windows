@@ -144,9 +144,21 @@ DISPLAY_SERVICE = "com.apple.coredevice.displayservice"
 def _open_tunnel(udid: str, transport: str):
     if transport == "wifi":
         return wifi_tunnel(udid)
-    from pymobiledevice3.remote.rsd_tunnel import PreferredRsdTunnel
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
+    from pymobiledevice3.remote.userspace_tunnel import TunnelProvider, UserspaceRsdTunnel
 
-    return PreferredRsdTunnel(serial=udid, autopair=True)
+    async def cable_provider():
+        # A reconnect can race the USB entry disappearing. Never silently
+        # switch to a network alias with the same serial number.
+        lockdown = await create_using_usbmux(serial=udid, connection_type="USB")
+        try:
+            return TunnelProvider(await CoreDeviceTunnelProxy.create(lockdown), lockdown)
+        except BaseException:
+            await lockdown.close()
+            raise
+
+    return UserspaceRsdTunnel(serial=udid, provider_factory=cable_provider)
 
 
 async def _serve(udid: str, transport: str, password: str, report) -> None:
@@ -178,10 +190,8 @@ async def _serve(udid: str, transport: str, password: str, report) -> None:
 
 
 async def _watch_disconnect(tunnel, report) -> None:
-    # PreferredRsdTunnel caches its original rsd. Its underlying userspace
-    # tunnel (also used directly for Wi-Fi) clears rsd on transport loss.
-    handle = getattr(tunnel, "_handle", None) or tunnel
-    while handle.rsd is not None:
+    # UserspaceRsdTunnel clears rsd when the underlying transport closes.
+    while tunnel.rsd is not None:
         await asyncio.sleep(1)
     report(phase="stopping", url=None, note="iPhone disconnected. Resetting the connection...")
 

@@ -57,6 +57,18 @@ def _silent_worker(control, clipboard, udid, transport, password):
     return
 
 
+def _reset_worker(control, clipboard, udid, transport, password, *, drops=None):
+    _ready(control, udid, transport)
+    if drops is None or not drops.is_set():
+        if drops is not None:
+            drops.set()
+        control.send({"phase": "stopping", "url": None})
+    else:
+        control.send({"note": "reconnected"})
+    if control.recv() != "stop":
+        raise AssertionError("Expected stop")
+
+
 def _disconnecting_worker(control, clipboard, udid, transport, password, *, closed):
     """Exercise the real worker and its cancel path with a simulated USB transport."""
     from handset import screen_worker, stream
@@ -67,7 +79,6 @@ def _disconnecting_worker(control, clipboard, udid, transport, password, *, clos
                 peer_info={"Services": {screen_worker.DISPLAY_SERVICE: {}}},
                 service=SimpleNamespace(address=("127.0.0.1", 0)),
             )
-            self._handle = SimpleNamespace(rsd=self.rsd)
             return self.rsd
 
         async def __aexit__(self, *args):
@@ -80,7 +91,7 @@ def _disconnecting_worker(control, clipboard, udid, transport, password, *, clos
         # the underlying tunnel with the HTTP server still waiting.
         server._on_listening()
         await asyncio.sleep(0.15)
-        tunnel._handle.rsd = None
+        tunnel.rsd = None
         await asyncio.Future()
 
     with (
@@ -181,9 +192,46 @@ class ScreenLifecycleTests(unittest.TestCase):
 
     def test_transport_loss_cancels_the_stream_and_releases_the_tunnel(self):
         closed = multiprocessing.get_context("spawn").Event()
-        with patch.object(screen, "run_worker", partial(_disconnecting_worker, closed=closed)):
+        with (
+            patch.object(screen, "run_worker", partial(_disconnecting_worker, closed=closed)),
+            patch.object(screen, "_USB_RETRY_DELAYS", (0,)),
+            patch.object(screen, "_usb_udids", return_value=["other"]),
+        ):
             screen.start_screen("first", "usb")
             self.wait_for("running", during=("starting",))
-            self.wait_for("idle", during=("running", "stopping"))
+            self.wait_for("idle", during=("running", "starting"))
             self.assertTrue(closed.is_set())
         self.start("second")
+
+    def test_same_usb_phone_recovers_in_a_fresh_worker(self):
+        drops = multiprocessing.get_context("spawn").Event()
+        with (
+            patch.object(screen, "run_worker", partial(_reset_worker, drops=drops)),
+            patch.object(screen, "_USB_RETRY_DELAYS", (0,)),
+            patch.object(screen, "_usb_udids", return_value=["first"]) as scan,
+        ):
+            screen.start_screen("first", "usb")
+            live = self.wait_for("running", note="reconnected")
+            self.assertEqual((live["udid"], live["transport"]), ("first", "usb"))
+            scan.assert_called_once_with()
+
+    def test_stop_during_reconnect_cancels_retry(self):
+        with (
+            patch.object(screen, "run_worker", _reset_worker),
+            patch.object(screen, "_USB_RETRY_DELAYS", (30,)),
+            patch.object(screen, "_usb_udids") as scan,
+        ):
+            screen.start_screen("first", "usb")
+            self.wait_for("starting", note="USB connection lost. Reconnecting…")
+            self.stop_and_check_idle()
+            scan.assert_not_called()
+
+    def test_persistent_usb_loss_has_a_retry_limit(self):
+        with (
+            patch.object(screen, "run_worker", _reset_worker),
+            patch.object(screen, "_USB_RETRY_DELAYS", (0, 0)),
+            patch.object(screen, "_usb_udids", return_value=["first"]) as scan,
+        ):
+            screen.start_screen("first", "usb")
+            self.assertIn("USB", self.wait_for("error")["error"])
+            self.assertEqual(scan.call_count, 2)

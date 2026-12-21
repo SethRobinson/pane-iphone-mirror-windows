@@ -13,7 +13,7 @@ import contextlib
 import re
 import socket
 import struct
-from typing import Optional
+import sys
 
 _VPN_ADAPTER = re.compile(
     r"tap|tun|wintun|wireguard|nordlynx|nordvpn|openvpn|proton|surfshark|expressvpn|"
@@ -186,6 +186,28 @@ def _patch_bonjour() -> None:
 
     bonjour._bind_ipv4 = bind_ipv4
     bonjour._send_query_all = send_query_all
+    if sys.platform == "win32":
+        original_pick = bonjour._Adapters.pick_iface_for_ip
+
+        def pick_iface_for_ip(self, ip_str, family, v6_scopeid):
+            if family != socket.AF_INET6 or not ip_str.lower().startswith("fe80:"):
+                return original_pick(self, ip_str, family, v6_scopeid)
+            # Bonjour appends %iface to link-local addresses. Windows needs
+            # the numeric zone. A driver description can exceed IDNA's 63 bytes.
+            if v6_scopeid:
+                return str(v6_scopeid)
+            # An IPv4 mDNS packet can carry an IPv6 record without a zone.
+            iface = original_pick(self, ip_str, family, v6_scopeid)
+            for adapter in self.adapters:
+                if iface and iface in (adapter.nice_name, adapter.name):
+                    for entry in adapter.ips:
+                        if isinstance(entry.ip, tuple) and entry.ip[0].lower().startswith("fe80:") and entry.ip[2]:
+                            return str(entry.ip[2])
+                    if adapter.index:
+                        return str(adapter.index)
+            return None
+
+        bonjour._Adapters.pick_iface_for_ip = pick_iface_for_ip
     _bonjour_patched = True
 
 
@@ -206,7 +228,7 @@ def pair_for_wifi(udid: str) -> dict:
         from pymobiledevice3.lockdown import create_using_usbmux
         from pymobiledevice3.remote.tunnel_service import RemotePairingLockdownService
 
-        lockdown = await create_using_usbmux(serial=udid)
+        lockdown = await create_using_usbmux(serial=udid, connection_type="USB")
         service = await RemotePairingLockdownService.create(lockdown)
         try:
             await service.connect(autopair=True)
@@ -223,12 +245,13 @@ def pair_for_wifi(udid: str) -> dict:
     return {"ok": udid in wifi_paired_udids(), "paired": wifi_paired_udids()}
 
 
-async def _wifi_provider(serial: Optional[str], autopair: bool, remotepairing_fallback: bool = True):
+async def _wifi_provider(serial: str):
     from pymobiledevice3.remote import tunnel_service
+    from pymobiledevice3.remote.userspace_tunnel import TunnelProvider
 
     _patch_bonjour()
     services = await tunnel_service.get_remote_pairing_tunnel_services(
-        udid=serial, bonjour_timeout=BONJOUR_TIMEOUT
+        udid=serial, bonjour_timeout=BONJOUR_TIMEOUT, first_address_only=True
     )
     if not services:
         if serial and not remote_pairing_record_ok(serial):
@@ -242,14 +265,6 @@ async def _wifi_provider(serial: Optional[str], autopair: bool, remotepairing_fa
         if probe["remotepairingAdvertisements"] == 0:
             raise WifiNotFoundError(f"{WIFI_NOT_FOUND_HINT} {WIFI_NOT_FOUND_NO_ADS}")
         raise WifiNotFoundError(WIFI_NOT_FOUND_HINT)
-    for extra in services[1:]:
-        await extra.close()
-    # pymobiledevice3 11.59+ expects a TunnelProvider. Older releases used a
-    # plain (service, lockdown) tuple.
-    try:
-        from pymobiledevice3.remote.userspace_tunnel import TunnelProvider
-    except ImportError:
-        return services[0], None
     return TunnelProvider(services[0])
 
 
@@ -259,17 +274,6 @@ class WifiNotFoundError(RuntimeError):
 
 def wifi_tunnel(udid: str):
     """An RSD tunnel to ``udid`` over Wi-Fi, used like ``PreferredRsdTunnel``."""
-    from pymobiledevice3.remote import userspace_tunnel
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
 
-    class WifiRsdTunnel(userspace_tunnel.UserspaceRsdTunnel):
-        # The base class always starts from USB (usbmux); swap in the network
-        # provider for the duration of this tunnel's setup only.
-        async def _aopen_locked(self):
-            original = userspace_tunnel._create_no_root_tunnel_provider
-            userspace_tunnel._create_no_root_tunnel_provider = _wifi_provider
-            try:
-                return await super()._aopen_locked()
-            finally:
-                userspace_tunnel._create_no_root_tunnel_provider = original
-
-    return WifiRsdTunnel(serial=udid, autopair=False)
+    return UserspaceRsdTunnel(serial=udid, autopair=False, provider_factory=lambda: _wifi_provider(udid))

@@ -25,8 +25,9 @@ let rafScheduled = false;
 let lastFrame = null;
 let display = null;
 let frameCount = 0;
-let runGeneration = 0;
-let abortStream = null;
+let activeRun = null;
+let reconnectTimer = null;
+const RECONNECT_DELAYS = [500, 1000, 2000];
 
 function setStatus(text, tone) {
   if (!statusEl) return;
@@ -316,13 +317,14 @@ function toggleRecording() {
   tellParent({ recording: true, note: "Recording. Press Stop to save the clip." });
 }
 
-async function fetchCodecWithRetry() {
+async function fetchCodecWithRetry(signal) {
   const delays = [200, 500, 1000, 2000, 3000, 4000];
   let lastErr = "";
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, delays[attempt - 1]));
+    if (signal.aborted) return;
     try {
-      const resp = await fetch(`${MIRROR}/codec`, { cache: "no-store" });
+      const resp = await fetch(`${MIRROR}/codec`, { cache: "no-store", signal });
       if (!resp.ok) {
         lastErr = `HTTP ${resp.status}`;
         continue;
@@ -335,6 +337,7 @@ async function fetchCodecWithRetry() {
       const description = Uint8Array.from(atob(info.description), (c) => c.charCodeAt(0));
       return { ...info, codec: info.codec.trim(), description };
     } catch (err) {
+      if (signal.aborted) throw err;
       lastErr = err.message || String(err);
     }
   }
@@ -387,6 +390,10 @@ function drawPending() {
   const f = pendingFrame;
   pendingFrame = null;
   if (!f) return;
+  if (!activeRun || activeRun.signal.aborted) {
+    f.close();
+    return;
+  }
   try {
     drawFrame(f);
     if (!lastFrame) setStatus("Live", "ok");
@@ -399,15 +406,11 @@ function drawPending() {
   lastFrame = f;
 }
 
-async function run(generation) {
+async function run(signal) {
   setStatus("Connecting to stream…");
   frameCount = 0;
   const startedAt = performance.now();
   const watchdog = window.setInterval(() => {
-    if (generation !== runGeneration) {
-      window.clearInterval(watchdog);
-      return;
-    }
     if (frameCount > 0) {
       window.clearInterval(watchdog);
       return;
@@ -421,8 +424,9 @@ async function run(generation) {
     }
   }, 1000);
 
-  const info = await fetchCodecWithRetry();
-  if (generation !== runGeneration) return;
+  signal.addEventListener("abort", () => window.clearInterval(watchdog));
+  const info = await fetchCodecWithRetry(signal);
+  if (signal.aborted) return;
 
   display = info.display ?? null;
   function videoConfig({ codec, description, codedWidth, codedHeight }) {
@@ -432,6 +436,7 @@ async function run(generation) {
   }
   let decoderConfig = videoConfig(info);
   const support = await VideoDecoder.isConfigSupported(decoderConfig);
+  if (signal.aborted) return;
   if (!support.supported) {
     setStatus("This browser cannot decode the iPhone video stream.", "warn");
     return;
@@ -443,7 +448,7 @@ async function run(generation) {
   const buildDecoder = () =>
     new VideoDecoder({
       output: (frame) => {
-        if (generation !== runGeneration) {
+        if (signal.aborted) {
           frame.close();
           return;
         }
@@ -460,33 +465,39 @@ async function run(generation) {
         frameCount += 1;
       },
       error: () => {
+        if (signal.aborted) return;
         needsResync = true;
         if (!autoRestartUsed && frameCount < 5) {
           autoRestartUsed = true;
-          fetch(`${MIRROR}/restart`, { method: "POST", cache: "no-store" }).catch(() => {});
+          fetch(`${MIRROR}/restart`, { method: "POST", cache: "no-store", signal }).catch(() => {});
         } else {
-          fetch(`${MIRROR}/pli`, { method: "POST", cache: "no-store" }).catch(() => {});
+          fetch(`${MIRROR}/pli`, { method: "POST", cache: "no-store", signal }).catch(() => {});
         }
       },
     });
 
   let decoder = buildDecoder();
+  signal.addEventListener("abort", () => {
+    if (decoder.state !== "closed") decoder.close();
+  });
   decoder.configure(decoderConfig);
   setStatus("Waiting for video…");
 
   let resp = null;
   const streamDelays = [300, 600, 1200, 2000, 3000, 5000, 8000];
   for (let a = 0; a <= streamDelays.length; a++) {
-    if (generation !== runGeneration) return;
+    if (signal.aborted) return;
     if (a > 0) {
       setStatus(`Waiting for video stream (retry ${a})…`);
       await new Promise((r) => setTimeout(r, streamDelays[a - 1]));
+      if (signal.aborted) return;
       if (a === 2) {
-        await fetch(`${MIRROR}/pli`, { method: "POST", cache: "no-store" }).catch(() => {});
+        await fetch(`${MIRROR}/pli`, { method: "POST", cache: "no-store", signal }).catch(() => {});
       }
     }
     try {
-      const r = await fetch(`${MIRROR}/stream.bin`, { cache: "no-store" });
+      const r = await fetch(`${MIRROR}/stream.bin`, { cache: "no-store", signal });
+      if (signal.aborted) return;
       if (r.ok) {
         resp = r;
         break;
@@ -497,23 +508,27 @@ async function run(generation) {
       }
       setStatus(`Stream error (HTTP ${r.status})`, "warn");
     } catch (err) {
+      if (signal.aborted) return;
       setStatus(err.message || "Stream unreachable", "warn");
     }
   }
-  if (!resp || generation !== runGeneration) {
+  if (signal.aborted) return;
+  if (!resp) {
     setStatus("Cannot reach the video stream. Stop mirroring and start again.", "warn");
     return;
   }
 
   const reader = resp.body.getReader();
-  abortStream = () => reader.cancel().catch(() => {});
+  signal.addEventListener("abort", () => reader.cancel().catch(() => {}));
   let buf = new Uint8Array(0);
   let timestamp = 0;
   let gotKey = false;
 
-  while (generation === runGeneration) {
-    const { value, done } = await reader.read();
-    if (done) break;
+  while (!signal.aborted) {
+    // A broken upstream connection can arrive as either EOF or a rejected read.
+    const { value, done } = await reader.read().catch(() => ({ done: true }));
+    if (signal.aborted) return;
+    if (done) return true;
     const merged = new Uint8Array(buf.length + value.length);
     merged.set(buf);
     merged.set(value, buf.length);
@@ -587,18 +602,12 @@ async function run(generation) {
       }
     }
   }
-  if (generation === runGeneration) {
-    setStatus("Stream ended. Stop mirroring and start again.", "warn");
-  }
 }
 
-function beginRun() {
-  runGeneration += 1;
-  const generation = runGeneration;
-  if (abortStream) {
-    abortStream();
-    abortStream = null;
-  }
+function endRun() {
+  window.clearTimeout(reconnectTimer);
+  activeRun?.abort();
+  activeRun = null;
   if (pendingFrame) {
     try {
       pendingFrame.close();
@@ -612,9 +621,34 @@ function beginRun() {
     lastFrame = null;
   }
   frameCount = 0;
-  run(generation).catch((err) => {
-    setStatus(err.message || "Mirror failed", "warn");
-  });
 }
 
+async function beginRun(attempt = 0) {
+  endRun();
+  const controller = new AbortController();
+  activeRun = controller;
+  try {
+    const ended = await run(controller.signal);
+    if (!ended || controller.signal.aborted) return;
+    // Re-subscribe with fresh codec and framing state. Restarting the device
+    // encoder for every transient disconnect can leave it unresponsive.
+    if (attempt >= RECONNECT_DELAYS.length) {
+      setStatus("Stream ended. Stop mirroring and start again.", "warn");
+      return;
+    }
+    setStatus("Reconnecting to video…");
+    reconnectTimer = window.setTimeout(() => {
+      if (activeRun === controller) beginRun(attempt + 1);
+    }, RECONNECT_DELAYS[attempt]);
+  } catch (err) {
+    if (!controller.signal.aborted) setStatus(err.message || "Mirror failed", "warn");
+  } finally {
+    controller.abort();
+  }
+}
+
+window.addEventListener("pagehide", endRun);
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) beginRun();
+});
 beginRun();
