@@ -100,7 +100,22 @@ test("STOP clears the live view, waits for teardown, and allows a fresh start", 
   const stop = $("#stop-mirroring");
   assert.match(frame.src, /^\/mirror\.html/);
   assert.equal(window.keysEnabled(), true);
-  $("#phone-shell").classList.add("is-landscape");
+  const shell = $("#phone-shell");
+  shell.style = { setProperty() {} };
+  shell.closest = () => null;
+  window.PaneAppearance = require("../handset/web/appearance.js").createController({
+    getElementById: id => $("#" + id),
+    querySelector: () => ({ clientWidth: 900, clientHeight: 700 }),
+  }, {
+    addEventListener() {}, ResizeObserver: class { observe() {} }, requestAnimationFrame(fn) { fn(); },
+  });
+  frame.contentWindow = {};
+  const rotate = () => window.dispatchEvent(Object.assign(new Event("message"), {
+    source: frame.contentWindow, origin: window.location.origin,
+    data: { source: "handset-mirror", landscape: true, width: 1920, height: 1080, side: "right" },
+  }));
+  rotate();
+  assert.equal(shell.dataset.orientation, "right");
 
   routes["POST /api/screen/stop"] = () => (state.screen = { phase: "stopping" });
   stop.click();
@@ -109,7 +124,9 @@ test("STOP clears the live view, waits for teardown, and allows a fresh start", 
   assert.equal(frame.hidden, true);
   assert.equal(frame.src, "about:blank");
   assert.equal(window.keysEnabled(), false);
-  assert.ok(!$("#phone-shell").classList.contains("is-landscape"));
+  assert.equal(shell.dataset.orientation, "portrait");
+  rotate();
+  assert.equal(shell.dataset.orientation, "portrait", "ignore orientation from the stopped viewer");
   assert.ok(stop.disabled);
   assert.ok($("#show-screen").disabled);
 

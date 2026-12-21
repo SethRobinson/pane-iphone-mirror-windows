@@ -28,6 +28,8 @@ let frameCount = 0;
 let activeRun = null;
 let reconnectTimer = null;
 const RECONNECT_DELAYS = [500, 1000, 2000];
+let renderedRotation = 0;
+let sentOrientation = '';
 
 function setStatus(text, tone) {
   if (!statusEl) return;
@@ -52,8 +54,13 @@ function fitCanvas() {
 
 function publishOrientation() {
   const landscape = canvas.width > canvas.height;
+  const normalized = ((renderedRotation % 360) + 360) % 360;
+  const side = normalized === 90 ? 'right' : 'left';
+  const key = `${canvas.width}:${canvas.height}:${side}`;
+  if (!canvas.width || !canvas.height || key === sentOrientation) return;
+  sentOrientation = key;
   try {
-    window.parent.postMessage({ source: "handset-mirror", landscape }, window.location.origin);
+    window.parent.postMessage({ source: "handset-mirror", landscape, width: canvas.width, height: canvas.height, side }, window.location.origin);
   } catch (_) {}
 }
 
@@ -356,6 +363,7 @@ function drawFrame(f) {
   const capture = captureRotation(f);
   const captureSideways = Math.abs(capture % 180) === 90;
   const rotation = capture + visualRotation;
+  if (rotation !== renderedRotation) { renderedRotation = rotation; publishOrientation(); }
   const sideways = Math.abs(rotation % 180) === 90;
   let fw = f.displayWidth;
   let fh = f.displayHeight;
