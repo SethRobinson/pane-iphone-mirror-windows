@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Mirror and control an iPhone from Windows.</b><br>
-  <b>Build from source to use this fork's changes. The download link points to the upstream release.</b>
+  <b>(This is Seth's forked version that has some minor tweaks, but ONLY if you build from source)</b>
 </p>
 
 <p align="center">
